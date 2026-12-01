@@ -1,0 +1,27 @@
+[package]
+name = "collab-capture"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Headless two-track meeting capture (mic + system audio, echo-cancelled) for the Collab desktop voice sidecar"
+
+[[bin]]
+name = "collab-capture"
+path = "src/main.rs"
+
+[dependencies]
+anlg-audio = { workspace = true }
+anlg-audio-actual = { workspace = true }
+
+anyhow = { workspace = true }
+base64 = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+hound = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "io-std", "io-util", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
