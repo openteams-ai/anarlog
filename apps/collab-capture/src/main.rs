@@ -8,6 +8,7 @@
 //!   collab-capture devices            # JSON: input devices
 //!   collab-capture record --out DIR   # writes DIR/mic.wav + DIR/system.wav,
 //!                                     # streams JSON lines on stdout (see sink.rs)
+//!   collab-capture record --no-files  # stream only; the parent keeps the audio
 //!
 //! `record` stops on stdin EOF (the parent closing the pipe), SIGINT, SIGTERM,
 //! or `--max-seconds`. Logs go to stderr; stdout carries only JSON events.
@@ -42,8 +43,16 @@ enum Cmd {
     /// Record until stdin closes or a signal arrives.
     Record {
         /// Directory for mic.wav and system.wav. Must not already contain them.
-        #[arg(long)]
-        out: PathBuf,
+        /// Omit with --no-files when the reader of stdout keeps the audio.
+        #[arg(
+            long,
+            required_unless_present = "no_files",
+            conflicts_with = "no_files"
+        )]
+        out: Option<PathBuf>,
+        /// Stream only; write no WAVs (the parent process owns the recording).
+        #[arg(long, conflicts_with_all = ["no_stream", "keep_raw"])]
+        no_files: bool,
         #[arg(long)]
         mic_device: Option<String>,
         #[arg(long, default_value_t = 16_000)]
@@ -103,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Record {
             out,
+            no_files: _,
             mic_device,
             sample_rate,
             chunk_size,
@@ -113,7 +123,7 @@ async fn main() -> anyhow::Result<()> {
             max_seconds,
         } => {
             let stdout = (!no_stream).then(|| std::io::BufWriter::new(std::io::stdout()));
-            let mut sink = Sink::create(&out, sample_rate, keep_raw, stdout)?;
+            let mut sink = Sink::create(out.as_deref(), sample_rate, keep_raw, stdout)?;
             let mut stream = audio
                 .open_capture(CaptureConfig {
                     sample_rate,

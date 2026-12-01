@@ -24,7 +24,8 @@ pub enum Event<'a> {
     Started {
         sample_rate: u32,
         aec: bool,
-        files: &'a Files,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        files: Option<&'a Files>,
     },
     Ready {
         track: Track,
@@ -50,7 +51,8 @@ pub enum Event<'a> {
     Stopped {
         reason: &'a str,
         seconds: f64,
-        files: &'a Files,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        files: Option<&'a Files>,
     },
 }
 
@@ -74,12 +76,16 @@ impl Files {
 
 type Wav = hound::WavWriter<std::io::BufWriter<std::fs::File>>;
 
-pub struct Sink<W: Write> {
-    sample_rate: u32,
-    files: Files,
+struct Wavs {
     mic: Wav,
     system: Wav,
     mic_raw: Option<Wav>,
+}
+
+pub struct Sink<W: Write> {
+    sample_rate: u32,
+    files: Option<Files>,
+    wavs: Option<Wavs>,
     samples: u64,
     out: Option<W>,
 }
@@ -113,27 +119,34 @@ fn pcm_b64(samples: &[f32]) -> String {
 }
 
 impl<W: Write> Sink<W> {
-    /// `out` is where JSON events go; `None` writes files only.
+    /// `dir` is where the WAVs go (`None`: stream only, the caller keeps the
+    /// audio); `out` is where JSON events go (`None`: files only).
     pub fn create(
-        dir: &Path,
+        dir: Option<&Path>,
         sample_rate: u32,
         keep_raw: bool,
         out: Option<W>,
     ) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let files = Files::in_dir(dir, keep_raw);
-        let mic = wav(&files.mic, sample_rate)?;
-        let system = wav(&files.system, sample_rate)?;
-        let mic_raw = match &files.mic_raw {
-            Some(p) => Some(wav(p, sample_rate)?),
-            None => None,
+        let (files, wavs) = match dir {
+            None => (None, None),
+            Some(dir) => {
+                std::fs::create_dir_all(dir)?;
+                let files = Files::in_dir(dir, keep_raw);
+                let wavs = Wavs {
+                    mic: wav(&files.mic, sample_rate)?,
+                    system: wav(&files.system, sample_rate)?,
+                    mic_raw: match &files.mic_raw {
+                        Some(p) => Some(wav(p, sample_rate)?),
+                        None => None,
+                    },
+                };
+                (Some(files), Some(wavs))
+            }
         };
         Ok(Self {
             sample_rate,
             files,
-            mic,
-            system,
-            mic_raw,
+            wavs,
             samples: 0,
             out,
         })
@@ -163,7 +176,7 @@ impl<W: Write> Sink<W> {
         self.emit(&Event::Started {
             sample_rate: self.sample_rate,
             aec,
-            files: &files,
+            files: files.as_ref(),
         })
     }
 
@@ -179,12 +192,14 @@ impl<W: Write> Sink<W> {
         let t = self.seconds();
         // Tracks are aligned upstream; guard anyway so a short side can't skew the clock.
         let n = mic.len().max(system.len());
-        for i in 0..n {
-            self.mic.write_sample(to_i16(*mic.get(i).unwrap_or(&0.0)))?;
-            self.system
-                .write_sample(to_i16(*system.get(i).unwrap_or(&0.0)))?;
-            if let Some(raw) = self.mic_raw.as_mut() {
-                raw.write_sample(to_i16(*mic_raw.get(i).unwrap_or(&0.0)))?;
+        if let Some(w) = self.wavs.as_mut() {
+            for i in 0..n {
+                w.mic.write_sample(to_i16(*mic.get(i).unwrap_or(&0.0)))?;
+                w.system
+                    .write_sample(to_i16(*system.get(i).unwrap_or(&0.0)))?;
+                if let Some(raw) = w.mic_raw.as_mut() {
+                    raw.write_sample(to_i16(*mic_raw.get(i).unwrap_or(&0.0)))?;
+                }
             }
         }
         self.samples += n as u64;
@@ -207,14 +222,16 @@ impl<W: Write> Sink<W> {
     }
 
     /// Finalizes both WAVs (headers carry the length) and emits `stopped`.
-    pub fn finish(mut self, reason: &str) -> anyhow::Result<Files> {
+    pub fn finish(mut self, reason: &str) -> anyhow::Result<Option<Files>> {
         let seconds = self.seconds();
         let files = self.files.clone();
         let out = self.out.take();
-        self.mic.finalize()?;
-        self.system.finalize()?;
-        if let Some(raw) = self.mic_raw {
-            raw.finalize()?;
+        if let Some(w) = self.wavs.take() {
+            w.mic.finalize()?;
+            w.system.finalize()?;
+            if let Some(raw) = w.mic_raw {
+                raw.finalize()?;
+            }
         }
         if let Some(mut out) = out {
             let _ = serde_json::to_writer(
@@ -222,7 +239,7 @@ impl<W: Write> Sink<W> {
                 &Event::Stopped {
                     reason,
                     seconds,
-                    files: &files,
+                    files: files.as_ref(),
                 },
             );
             let _ = out.write_all(b"\n");
@@ -249,7 +266,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut out = Vec::new();
         {
-            let mut sink = Sink::create(dir.path(), 16_000, false, Some(&mut out)).unwrap();
+            let mut sink = Sink::create(Some(dir.path()), 16_000, false, Some(&mut out)).unwrap();
             assert!(sink.started(true));
             let mic = vec![0.5f32; 160];
             let sys = vec![-0.25f32; 160];
@@ -297,7 +314,7 @@ mod tests {
     #[test]
     fn keep_raw_writes_the_unprocessed_mic_too() {
         let dir = tempfile::tempdir().unwrap();
-        let mut sink: Sink<Vec<u8>> = Sink::create(dir.path(), 16_000, true, None).unwrap();
+        let mut sink: Sink<Vec<u8>> = Sink::create(Some(dir.path()), 16_000, true, None).unwrap();
         sink.frame(&[0.0; 10], &[0.0; 10], &[0.9; 10], false)
             .unwrap();
         sink.finish("signal").unwrap();
@@ -312,9 +329,9 @@ mod tests {
     #[test]
     fn refuses_to_overwrite_an_earlier_recording() {
         let dir = tempfile::tempdir().unwrap();
-        let sink: Sink<Vec<u8>> = Sink::create(dir.path(), 16_000, false, None).unwrap();
+        let sink: Sink<Vec<u8>> = Sink::create(Some(dir.path()), 16_000, false, None).unwrap();
         sink.finish("signal").unwrap();
-        assert!(Sink::<Vec<u8>>::create(dir.path(), 16_000, false, None).is_err());
+        assert!(Sink::<Vec<u8>>::create(Some(dir.path()), 16_000, false, None).is_err());
     }
 
     #[test]
@@ -329,7 +346,7 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let mut sink = Sink::create(dir.path(), 16_000, false, Some(Broken)).unwrap();
+        let mut sink = Sink::create(Some(dir.path()), 16_000, false, Some(Broken)).unwrap();
         assert!(
             !sink
                 .frame(&[0.1; 10], &[0.1; 10], &[0.1; 10], false)
@@ -342,6 +359,21 @@ mod tests {
             .unwrap()
             .duration();
         assert_eq!(n, 20);
+    }
+
+    #[test]
+    fn stream_only_writes_no_files() {
+        let mut out = Vec::new();
+        {
+            let mut sink = Sink::create(None, 16_000, false, Some(&mut out)).unwrap();
+            sink.started(true);
+            sink.frame(&[0.1; 10], &[0.2; 10], &[0.1; 10], false)
+                .unwrap();
+            assert_eq!(sink.finish("stdin_closed").unwrap().map(|f| f.mic), None);
+        }
+        let ev = lines(&out);
+        assert!(ev[0].get("files").is_none());
+        assert_eq!(ev.last().unwrap()["seconds"], 10.0 / 16_000.0);
     }
 
     #[test]
