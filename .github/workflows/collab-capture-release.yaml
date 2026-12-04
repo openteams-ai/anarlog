@@ -1,0 +1,90 @@
+# Builds the collab-capture helper (apps/collab-capture) for macOS and
+# publishes it as a GitHub release that the Collab desktop release build
+# downloads by pinned version and SHA-256. Binaries here are unsigned: the
+# Collab build signs and notarizes them inside its app bundle.
+#
+# Release: push a tag named collab-capture-v<semver> on the collab-capture
+# branch. The tag must match apps/collab-capture/Cargo.toml's version.
+name: collab-capture release
+
+on:
+  push:
+    tags:
+      - "collab-capture-v*"
+
+permissions: {}
+
+concurrency:
+  group: collab-capture-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: macos-15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust_install
+        with:
+          platform: macos
+      - name: Check the tag matches the crate version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          crate_version="$(awk -F '"' '/^version *=/ { print $2; exit }' apps/collab-capture/Cargo.toml)"
+          if [[ "${TAG}" != "collab-capture-v${crate_version}" ]]; then
+            echo "Tag ${TAG} does not match apps/collab-capture version ${crate_version}" >&2
+            exit 1
+          fi
+      - name: Test
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: cargo test --locked -p collab-capture
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked -p collab-capture --target "${TARGET}"
+      - name: Package
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          version="${TAG#collab-capture-v}"
+          archive="collab-capture-${version}-${TARGET}.tar.gz"
+          tar -czf "${archive}" -C "target/${TARGET}/release" collab-capture
+          shasum -a 256 "${archive}" > "${archive}.sha256"
+          cat "${archive}.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: collab-capture-${{ matrix.target }}
+          path: collab-capture-*.tar.gz*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: collab-capture-*
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release create "${TAG}" collab-capture-*.tar.gz collab-capture-*.tar.gz.sha256 \
+            --repo "${REPO}" \
+            --title "${TAG}" \
+            --prerelease \
+            --notes "collab-capture helper for the Collab desktop app (unsigned; Collab signs it in its bundle). Built from ${GITHUB_SHA}."
