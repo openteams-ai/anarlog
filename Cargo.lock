@@ -3372,6 +3372,7 @@ dependencies = [
  "anyhow",
  "audio",
  "audio-actual",
+ "audio-device",
  "base64 0.22.1",
  "clap",
  "hound",

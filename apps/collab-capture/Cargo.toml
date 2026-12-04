@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anlg-audio = { workspace = true }
 anlg-audio-actual = { workspace = true }
+anlg-audio-device = { workspace = true }
 
 anyhow = { workspace = true }
 base64 = { workspace = true }

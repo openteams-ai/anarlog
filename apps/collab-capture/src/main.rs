@@ -3,6 +3,8 @@
 //! Records the microphone and the machine's audio output (the other side of a call)
 //! as two aligned tracks, with echo cancellation on the mic so your speakers are not
 //! transcribed twice. Built on Anarlog's MIT `audio-actual` and `aec` crates.
+//! The canceller also turns your own voice down, so it is only used while the
+//! other side is audible on speakers; see `mic_select`.
 //!
 //!   collab-capture probe              # JSON: can we open the mic / system audio?
 //!   collab-capture devices            # JSON: input devices
@@ -13,6 +15,7 @@
 //! `record` stops on stdin EOF (the parent closing the pipe), SIGINT, SIGTERM,
 //! or `--max-seconds`. Logs go to stderr; stdout carries only JSON events.
 
+mod mic_select;
 mod sink;
 
 use std::path::PathBuf;
@@ -20,6 +23,7 @@ use std::path::PathBuf;
 use anlg_audio::{AudioProvider, CaptureChannel, CaptureConfig, CaptureEvent};
 use anlg_audio_actual::ActualAudio;
 use clap::{Parser, Subcommand};
+use mic_select::MicSelector;
 use serde_json::json;
 use sink::{Event, Sink, Track};
 use tokio::io::AsyncReadExt;
@@ -134,7 +138,8 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("open capture: {e}"))?;
             sink.started(!no_aec);
 
-            let reason = record(&mut sink, &mut stream, ignore_stdin, max_seconds).await;
+            let mut mics = MicSelector::new(sample_rate);
+            let reason = record(&mut sink, &mut stream, &mut mics, ignore_stdin, max_seconds).await;
             let seconds = sink.seconds();
             let files = sink.finish(reason)?;
             tracing::info!(reason, seconds, ?files, "stopped");
@@ -180,6 +185,7 @@ fn track(c: &CaptureChannel) -> Track {
 async fn record<W: std::io::Write>(
     sink: &mut Sink<W>,
     stream: &mut anlg_audio::CaptureStream,
+    mics: &mut MicSelector,
     ignore_stdin: bool,
     max_seconds: Option<f64>,
 ) -> &'static str {
@@ -193,12 +199,22 @@ async fn record<W: std::io::Write>(
     tokio::pin!(stdin);
     let term = terminated();
     tokio::pin!(term);
+    // Headphones can come and go mid-call; re-check the outputs now and then.
+    let mut output_check = tokio::time::interval(std::time::Duration::from_secs(2));
 
     loop {
         tokio::select! {
             _ = &mut stdin => return "stdin_closed",
             _ = tokio::signal::ctrl_c() => return "signal",
             _ = &mut term => return "signal",
+            _ = output_check.tick() => {
+                let headphones = tokio::task::spawn_blocking(|| {
+                    anlg_audio_device::headphone_only_output().is_some()
+                })
+                .await
+                .unwrap_or(false);
+                mics.set_headphones(headphones);
+            }
             item = stream.next_event() => {
                 let event = match item {
                     None => return "stream_ended",
@@ -222,7 +238,7 @@ async fn record<W: std::io::Write>(
                         continue;
                     }
                 };
-                let mic = frame.preferred_mic();
+                let mic = mics.select(&frame.raw_mic, frame.aec_mic.as_deref(), &frame.raw_speaker);
                 if let Err(e) = sink.frame(&mic, &frame.raw_speaker, &frame.raw_mic, gap) {
                     tracing::error!(error = %e, "write_failed");
                     return "write_failed";
