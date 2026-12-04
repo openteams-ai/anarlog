@@ -3366,6 +3366,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9589e1effc5cacbea347899645c654158b03b2053d24bb426fd3128ced6e423c"
 
 [[package]]
+name = "collab-capture"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "audio",
+ "audio-actual",
+ "audio-device",
+ "base64 0.22.1",
+ "clap",
+ "hound",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "color-eyre"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
